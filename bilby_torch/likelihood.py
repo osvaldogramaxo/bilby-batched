@@ -358,21 +358,56 @@ class BatchedLikelihood:
         # for every phase at once, it bounds both the matched-filter SNR^2 and 2 (<d|h> - <h|h> / 2)
         G_pinv = torch.linalg.pinv(G, hermitian=True)
 
-        def snr2(Z):
-            return torch.einsum('njt,njk,nkt->nt', Z, G_pinv, Z).clamp_min(0)
-
-        # matched-filter SNR (max over the chunk, bilby's time grid and 64 phases) and template SNR
+        # matched-filter SNR of each point (max over bilby's time grid and 64 phases) and template SNR
         Z = self._time_shifted(products, 0.0) if self.time_marginalization else Z
         coarse = _harmonics(ks, torch.linspace(0, 2 * np.pi, 65, dtype=torch.float64, device=dev)[:-1]) \
             if self.orbital_phase_marginalization else torch.ones(1, 1, dtype=torch.float64, device=dev)
         hh_coarse = torch.einsum('pj,njk,pk->np', coarse, G, coarse).clamp_min(1e-300)
-        snr_mf = float((torch.einsum('pj,njt->npt', coarse, Z) / hh_coarse.sqrt()[:, :, None]).amax().clamp_min(0))
-        snr_opt = float(hh_coarse.amax().sqrt())
+        snr_mf = (torch.einsum('pj,njt->npt', coarse, Z) / hh_coarse.sqrt()[:, :, None]).amax(dim=(1, 2))
+        snr_mf = snr_mf.clamp_min(0).cpu().numpy()
+        snr_opt = hh_coarse.amax(dim=1).sqrt().cpu().numpy()
+
+        # Grids from each point's own SNR (a chunk-wide maximum would let one loud point refine
+        # the grids of all the others); points with the same grids are integrated together
+        U = np.ones(n, dtype=int)
+        if self.time_marginalization:
+            if self.time_upsampling == 'auto':  # the time peak is ~2 ms / SNR wide: a spacing of ~1 ms / (SNR / 2) resolves it
+                U = np.clip(2 ** np.ceil(np.log2(np.maximum(snr_mf / 2, 1.0))), 1, 64).astype(int)
+            else:
+                U[:] = self.time_upsampling
+            if not self.orbital_phase_marginalization:
+                U[:] = U.max()  # cheap without phase grids: one group (per-point grids only add overhead)
+        n_phi = np.ones(n, dtype=int)
+        if self.orbital_phase_marginalization:
+            # the integrand is periodic and ~1/(2 SNR) wide in the phase, so the trapezoid rule
+            # converges exponentially once the spacing resolves it
+            snr = snr_mf if self.distance_marginalization else np.maximum(snr_mf, snr_opt)  # the distance follows the data
+            n_phi = np.clip(2 ** np.ceil(np.log2(np.maximum(self.phase_points_per_snr * snr, 1.0))), 64, 8192).astype(int)
+        # each group has a fixed overhead: move groups of < 32 points to the cheapest finer one
+        levels = sorted(set(zip(U.tolist(), n_phi.tolist())), key=lambda l: l[0] * l[1])
+        for u, m in levels:
+            here = (U == u) & (n_phi == m)
+            finer = [(u2, m2) for u2, m2 in levels if (u2, m2) != (u, m) and u2 >= u and m2 >= m
+                     and ((U == u2) & (n_phi == m2)).any()]
+            if 0 < here.sum() < 32 and finer:
+                U[here], n_phi[here] = min(finer, key=lambda l: l[0] * l[1])
+        out = np.empty(n)
+        for u, m in sorted(set(zip(U.tolist(), n_phi.tolist()))):
+            idx = np.flatnonzero((U == u) & (n_phi == m))
+            i = torch.as_tensor(idx, device=dev)
+            out[idx] = self._integrate({k: v[idx] for k, v in p.items()}, ks, G[i], G_pinv[i], Z[i],
+                                       [(ifo, product[i]) for ifo, product in products], u, m, draw_phase)
+        return out
+
+    def _integrate(self, p, ks, G, G_pinv, Z, products, U, n_phi, draw_phase):
+        """The rest of _chunk for points sharing a time upsampling U and n_phi phases."""
+        dev = self.device
+        n = len(p['geocent_time'])
+
+        def snr2(Z):
+            return torch.einsum('njt,njk,nkt->nt', Z, G_pinv, Z).clamp_min(0)
 
         if self.time_marginalization:
-            U = self.time_upsampling
-            if U == 'auto':  # the time peak is ~2 ms / SNR wide: a spacing of ~1 ms / (SNR / 2) resolves it
-                U = int(np.clip(2 ** np.ceil(np.log2(max(snr_mf / 2, 1.0))), 1, 64))
             Z = self._upsampled(products, Z, U)
             del products
             _, log_w = self._time_grid(p, U, n)
@@ -380,14 +415,10 @@ class BatchedLikelihood:
             log_w = torch.zeros(n, 1, dtype=torch.float64, device=dev)
 
         if self.orbital_phase_marginalization:
-            # Orbital phase on a uniform grid: the integrand is periodic and ~1/(2 SNR) wide, so the
-            # trapezoid rule converges exponentially once the spacing resolves it
-            snr = snr_mf if self.distance_marginalization else max(snr_mf, snr_opt)  # the distance follows the data
-            n_phi = int(np.clip(2 ** np.ceil(np.log2(max(self.phase_points_per_snr * snr, 1.0))), 64, 8192))
             phase = torch.linspace(0, 2 * np.pi, n_phi + 1, dtype=torch.float64, device=dev)[:-1]
             W = _harmonics(ks, phase)  # (n_phi, J)
         else:
-            n_phi, W = 1, torch.ones(1, 1, dtype=torch.float64, device=dev)
+            W = torch.ones(1, 1, dtype=torch.float64, device=dev)
         hh = torch.einsum('pj,njk,pk->np', W, G, W)  # (n, n_phi)
 
         scale = torch.as_tensor(p['luminosity_distance'], device=dev) / self._ref_dist \
