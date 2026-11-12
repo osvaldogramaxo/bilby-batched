@@ -151,7 +151,7 @@ class BatchedPocoMC(Sampler):
 
             @staticmethod
             def rvs(size=1):
-                samples = priors.sample_subset(keys, size)
+                samples = priors.sample_subset_constrained(keys, size)  # respects Constraint priors
                 return np.column_stack([samples[k] for k in keys])
 
         def log_likelihood(x):
