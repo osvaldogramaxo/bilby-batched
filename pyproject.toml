@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bilby-torch"
+version = "0.1.0"
+description = "Batched bilby gravitational-wave likelihoods in torch (CPU/GPU), with time, distance and orbital-phase marginalisation, for nessai and pocoMC"
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [
+    {name = "Osvaldo Gramaxo Freitas"}
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+requires-python = ">=3.11"
+dependencies = [
+    "bilby>=2.7.0",
+    "lalsuite>=7.26.1",
+    "numpy>=2.0",
+    "torch>=2.9.0",
+]
+
+[project.optional-dependencies]
+nessai = ["nessai>=0.15"]
+pocomc = ["pocomc>=1.2"]
+
+[project.urls]
+Repository = "https://github.com/osvaldogramaxo/bilby_torch"
+
+[tool.hatch.build.targets.wheel]
+packages = ["bilby_torch"]
