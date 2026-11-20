@@ -43,9 +43,11 @@ For an aligned-spin model with higher modes, H_m = Σ_l ₋₂Y_lm(θ_jn, π/2) 
 dependence on the phase is not of this form can return `{0: h₊ − i h×}` at the given phase
 and use the likelihood without orbital-phase marginalisation.
 
-`bilby_torch.selfcheck` has a toy example (`toy_source` and its batched `toy_waveform`);
-[DANSur_HM](https://github.com/osvaldogramaxo/DANSur_HM) (`dansur.batched_likelihood`) a
-real one.
+`bilby_torch.selfcheck` has a toy example (`toy_source` and its batched `toy_waveform`).
+[DANSur_HM](https://github.com/osvaldogramaxo/DANSur_HM) is a real one: pass
+`dansur.batched_waveform.dansur_modes(DANSur(device=..., hybridize=True))`, where `hybridize`
+continues the templates before the network's ~4000 M window with an IMRPhenomT(HM) inspiral.
+See `examples/dansur_injection.py`.
 
 ## Usage
 
@@ -101,7 +103,15 @@ compares the batched likelihood with bilby's for each combination of time and di
 marginalisation, the reconstructed SNRs, per-detector log likelihoods and time and distance
 draws with bilby's, and the orbital phase marginalisation with brute-force integration over
 the phase. With the toy waveform everything agrees to ~1e-12 in log L. `selfcheck.run(source_model, waveform)`
-runs the same checks for any aligned-spin BBH model.
+runs the same checks for any aligned-spin BBH model. `examples/dansur_check.py [cpu|cuda] [--hybridize]` runs them for DANSur_HM.
+
+## Examples and the sampler comparison
+
+- `examples/dansur_injection.py`: injection and recovery with DANSur_HM, with nessai, i-nessai or pocoMC.
+- `examples/dansur_check.py`: the checks above for DANSur_HM.
+- `comparison/`: a comparison of samplers on the batched likelihood (plan, pilot runs and results).
+
+The examples need DANSur_HM installed; bilby_torch itself does not depend on it.
 
 ## Performance
 
