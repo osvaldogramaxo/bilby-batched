@@ -56,7 +56,7 @@ parser.add_argument('--f-min', type=float, default=None,
 parser.add_argument('--hybridize', action='store_true',
                     help="DANSur: continue templates before the network's ~4000 M with the IMRPhenomT(HM) inspiral, "
                          "in both the batched and the script's bilby likelihood")
-parser.add_argument('--arm', default='thesis', choices=['thesis', 'matched', 'cpu', 'cpu_sampled'],
+parser.add_argument('--arm', default='thesis', choices=['thesis', 'matched', 'cpu', 'cpu_sampled', 'is'],
                     help="thesis: batched, orbital phase marginalised, time_upsampling='auto', jitter_time=False (default). "
                          "matched: batched with exactly bilby's likelihood (time + distance marginalised, time jitter, phase "
                          "sampled, time_upsampling=1). cpu: standard bilby + nessai on CPU with that same likelihood "
@@ -64,6 +64,15 @@ parser.add_argument('--arm', default='thesis', choices=['thesis', 'matched', 'cp
                          "orbital phase) on CPU with standard bilby + nessai and cpu_hm_likelihood.HMOrbitalPhaseLikelihood "
                          "(with --check-only: validate it against bilby and the thesis likelihood instead of sampling)")
 parser.add_argument('--sampler-seed', type=int, default=None, help="the sampler's seed (default --seed)")
+parser.add_argument('--nlive', type=int, default=None, help='nessai live points (default 1000)')
+parser.add_argument('--is-posterior', default=None, help="arm 'is': a bilby result whose posterior shapes the proposal")
+parser.add_argument('--is-n', type=int, default=1_000_000, help="arm 'is': number of proposal draws")
+parser.add_argument('--is-inflate', type=float, default=1.5, help="arm 'is': factor on the mixture components' widths")
+parser.add_argument('--inessai', action='store_true',
+                    help="with --sampler nessai: nessai's importance nested sampler (i-nessai) with its own defaults "
+                         "(--nlive if given), instead of the standard sampler's settings")
+parser.add_argument('--volume-fraction', type=float, default=None,
+                    help="nessai's latent-volume fraction of the flow proposal (constant_volume_mode; nessai's default 0.95)")
 args, _ = parser.parse_known_args()
 if args.arm in ('cpu', 'cpu_sampled'):
     # nessai forks its pool after the set-up has run DANSur's network; with GNU OpenMP thread teams already
@@ -153,6 +162,9 @@ def batched_run_sampler(likelihood, priors=None, outdir='.', label='label', **_)
     else:
         batched = BatchedLikelihood(likelihood, waveform, device=args.device, time_upsampling='auto',
                                     orbital_phase_marginalization=True)
+    if args.arm == 'is':
+        _is_evidence(batched, priors, outdir)
+        raise SystemExit(0)
     if args.evaluate:
         fixed = {k: v for k, v in priors.items() if isinstance(v, (float, int))}
         for i, path in enumerate(args.evaluate):
@@ -170,7 +182,12 @@ def batched_run_sampler(likelihood, priors=None, outdir='.', label='label', **_)
     label = f'{label}_{args.sampler}'
     common = dict(outdir=outdir, label=label, use_ratio=True, injection_parameters=injection)
     if args.sampler == 'nessai':  # the script's nessai settings (pe_1437_fixed)
-        sampler = BatchedNessai(batched, likelihood, priors, **common, seed=seed, **NESSAI, pytorch_threads=4)
+        if args.inessai:  # i-nessai's own defaults: the standard sampler's settings do not apply to it
+            extra = {} if args.nlive is None else dict(nlive=args.nlive)
+            sampler = BatchedNessai(batched, likelihood, priors, **common, seed=seed, importance_nested_sampler=True,
+                                    pytorch_threads=4, **extra)
+        else:
+            sampler = BatchedNessai(batched, likelihood, priors, **common, seed=seed, **NESSAI, pytorch_threads=4)
     else:
         sampler = BatchedPocoMC(batched, likelihood, priors, **common, random_state=seed,
                                 n_effective=args.n_effective, n_active=args.n_effective // 2, n_total=5000)
@@ -181,6 +198,10 @@ def batched_run_sampler(likelihood, priors=None, outdir='.', label='label', **_)
 
 
 NESSAI = dict(flow_class='gwflowproposal', nlive=1000, min_samples=1000, stopping=0.1)  # the script's (pe_1437_fixed)
+if args.nlive is not None:
+    NESSAI.update(nlive=args.nlive)
+if args.volume_fraction is not None:
+    NESSAI.update(volume_fraction=args.volume_fraction)
 if os.environ.get('PILOT_SMOKE'):  # a short run, to test the set-up only
     NESSAI.update(nlive=100, min_samples=100, stopping=50.0)
 
@@ -287,6 +308,70 @@ def _validate_cpu_hm(hm, likelihood, base, priors, injection, modes):
     for p in points[:4]:
         hm.log_likelihood_ratio(p)
     print(f'cost: {1e3 * (_time.perf_counter() - t0) / 4:.0f} ms per call (CPU, one thread)', flush=True)
+
+
+def _is_evidence(batched, priors, outdir, n_components=12, prior_share=0.15):
+    """Sampler-free ln Bayes factor of the thesis likelihood (time, distance and orbital phase marginalised) by importance
+    sampling: draws from q = (1 - prior_share) GMM + prior_share prior, with the GMM fitted to --is-posterior's samples in
+    the sampled parameters and its covariances scaled by --is-inflate^2; w = L_ratio prior / q, so
+    BF = mean(w) exactly in expectation, for any q that covers the prior support (the prior share guarantees it).
+    The constrained prior is normalised by the fraction of unconstrained draws passing the constraints."""
+    from scipy.special import logsumexp
+    from scipy.stats import multivariate_normal
+    from sklearn.mixture import GaussianMixture
+    rng = np.random.default_rng(args.sampler_seed or 0)
+    batched_priors = priors  # as bilby's likelihood fixed them (distance and time marginalised)
+    fixed = {k: float(v.peak if isinstance(v, bilby.core.prior.DeltaFunction) else v) for k, v in batched_priors.items()
+             if isinstance(v, (float, int, bilby.core.prior.DeltaFunction))}
+    keys = [k for k, v in batched_priors.items() if k not in fixed and not isinstance(v, bilby.core.prior.Constraint)
+            and k != 'phase']
+    print('sampled parameters:', keys, '| fixed:', fixed, flush=True)
+    # prior normalisation over the constraints
+    n_norm = 2_000_000
+    raw = {k: batched_priors[k].sample(n_norm) for k in keys}
+    frac = float(np.mean(batched_priors.evaluate_constraints(raw)))
+    ln_frac = np.log(frac)
+
+    def ln_prior(x):
+        lp = batched_priors.ln_prob(x, axis=0, normalized=False)
+        return np.where(np.isfinite(lp), lp - ln_frac, -np.inf)
+    post = bilby.core.result.read_in_result(args.is_posterior).posterior
+    X = np.column_stack([np.asarray(post[k], float) for k in keys])
+    gmm = GaussianMixture(n_components, covariance_type='full', random_state=0, reg_covar=1e-9).fit(X)
+    covs = gmm.covariances_ * args.is_inflate ** 2
+    comps = [multivariate_normal(m, c, allow_singular=False) for m, c in zip(gmm.means_, covs)]
+    n = args.is_n
+    n_prior = rng.binomial(n, prior_share)
+    which = rng.choice(len(comps), size=n - n_prior, p=gmm.weights_)
+    gmm_draws = np.vstack([comps[j].rvs(int((which == j).sum()), random_state=rng).reshape(-1, len(keys))
+                           for j in range(len(comps)) if (which == j).any()])
+    prior_draws = batched_priors.sample_subset_constrained(keys, n_prior)
+    draws = np.concatenate([gmm_draws, np.column_stack([np.asarray(prior_draws[k], float) for k in keys])])
+    x = {k: draws[:, i] for i, k in enumerate(keys)}
+    lp = ln_prior(x)
+    ln_gmm = logsumexp(np.stack([np.log(w) + c.logpdf(draws) for w, c in zip(gmm.weights_, comps)]), axis=0)
+    ln_q = np.logaddexp(np.log(1 - prior_share) + ln_gmm, np.where(np.isfinite(lp), np.log(prior_share) + lp, -np.inf))
+    inside = np.isfinite(lp)
+    print(f'{n} draws ({n_prior} from the prior), {inside.sum()} inside the prior support; constraint fraction {frac:.5f}',
+          flush=True)
+    ln_l = np.full(n, -np.inf)
+    pts = {**{k: v[inside] for k, v in x.items()}, **{k: np.full(inside.sum(), v) for k, v in fixed.items()}}
+    pts['phase'] = np.zeros(inside.sum())  # marginalised; ignored
+    import time as _time
+    t0 = _time.perf_counter()
+    ln_l[inside] = batched.log_likelihood_ratio(pts)
+    dt = _time.perf_counter() - t0
+    ln_w = np.where(inside, ln_l + lp - ln_q, -np.inf)
+    ln_bf = logsumexp(ln_w) - np.log(n)
+    w = np.exp(ln_w - ln_w.max())
+    ess = w.sum() ** 2 / (w ** 2).sum()
+    err = np.std(w) / np.sqrt(n) / np.mean(w)  # standard error of mean(w), relative = error in ln BF
+    boot = [logsumexp(ln_w[rng.integers(0, n, n)]) - np.log(n) for _ in range(200)]
+    print(f'IS ln BF {ln_bf:.4f} +- {err:.4f} (bootstrap sd {np.std(boot):.4f}); ESS {ess:.0f} of {n}; '
+          f'max weight share {w.max() / w.sum():.2e}; likelihood {inside.sum() / dt:.0f} points/s', flush=True)
+    np.savez(os.path.join(outdir, f'is_inflate{args.is_inflate}_seed{args.sampler_seed}.npz'), ln_w=ln_w, ln_l=ln_l,
+             ln_prior=lp, ln_q=ln_q, keys=keys, draws=draws.astype(np.float32), ln_bf=ln_bf, err=err, ess=ess,
+             constraint_fraction=frac)
 
 
 def _report(result, label):
