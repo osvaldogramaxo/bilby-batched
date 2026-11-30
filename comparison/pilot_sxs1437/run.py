@@ -68,6 +68,9 @@ parser.add_argument('--nlive', type=int, default=None, help='nessai live points 
 parser.add_argument('--is-posterior', default=None, help="arm 'is': a bilby result whose posterior shapes the proposal")
 parser.add_argument('--is-n', type=int, default=1_000_000, help="arm 'is': number of proposal draws")
 parser.add_argument('--is-inflate', type=float, default=1.5, help="arm 'is': factor on the mixture components' widths")
+parser.add_argument('--is-resample', type=int, default=0,
+                    help="arm 'is': also draw this many reference posterior samples by importance resampling and reconstruct "
+                         "the marginalised phase, time and distance for them (batched.reconstruct_marginalised)")
 parser.add_argument('--inessai', action='store_true',
                     help="with --sampler nessai: nessai's importance nested sampler (i-nessai) with its own defaults "
                          "(--nlive if given), instead of the standard sampler's settings")
@@ -337,9 +340,11 @@ def _is_evidence(batched, priors, outdir, n_components=12, prior_share=0.15):
         return np.where(np.isfinite(lp), lp - ln_frac, -np.inf)
     post = bilby.core.result.read_in_result(args.is_posterior).posterior
     X = np.column_stack([np.asarray(post[k], float) for k in keys])
-    gmm = GaussianMixture(n_components, covariance_type='full', random_state=0, reg_covar=1e-9).fit(X)
-    covs = gmm.covariances_ * args.is_inflate ** 2
-    comps = [multivariate_normal(m, c, allow_singular=False) for m, c in zip(gmm.means_, covs)]
+    mu, sd = X.mean(0), X.std(0)  # fit on standardised parameters: their scales differ by orders of magnitude
+    gmm = GaussianMixture(n_components, covariance_type='full', random_state=0, reg_covar=1e-6).fit((X - mu) / sd)
+    means = mu + gmm.means_ * sd
+    covs = gmm.covariances_ * np.outer(sd, sd) * args.is_inflate ** 2
+    comps = [multivariate_normal(m, c, allow_singular=False) for m, c in zip(means, covs)]
     n = args.is_n
     n_prior = rng.binomial(n, prior_share)
     which = rng.choice(len(comps), size=n - n_prior, p=gmm.weights_)
@@ -369,9 +374,21 @@ def _is_evidence(batched, priors, outdir, n_components=12, prior_share=0.15):
     boot = [logsumexp(ln_w[rng.integers(0, n, n)]) - np.log(n) for _ in range(200)]
     print(f'IS ln BF {ln_bf:.4f} +- {err:.4f} (bootstrap sd {np.std(boot):.4f}); ESS {ess:.0f} of {n}; '
           f'max weight share {w.max() / w.sum():.2e}; likelihood {inside.sum() / dt:.0f} points/s', flush=True)
+    post = {}
+    if args.is_resample:  # reference posterior samples, with the marginalised parameters reconstructed
+        p = np.exp(ln_w - ln_w.max())
+        idx = rng.choice(n, size=args.is_resample, replace=True, p=p / p.sum())
+        sel = {**{k: x[k][idx] for k in keys}, **{k: np.full(len(idx), v) for k, v in fixed.items()}}
+        sel['phase'] = np.zeros(len(idx))
+        rec = batched.reconstruct_marginalised(sel, rng=rng)
+        post = {f'post_{k}': np.asarray(v) for k, v in {**sel, **rec}.items()}
+        for k in ('luminosity_distance', 'phase', 'chi_1', 'mass_ratio', 'chirp_mass', 'theta_jn', 'psi'):
+            lo, med, hi = np.percentile(post[f'post_{k}'], [5, 50, 95])
+            print(f'  reference posterior {k:20s} {med:10.4f} [{lo:10.4f}, {hi:10.4f}]', flush=True)
+        print(f'  ({len(np.unique(idx))} distinct draws among {len(idx)} resampled)', flush=True)
     np.savez(os.path.join(outdir, f'is_inflate{args.is_inflate}_seed{args.sampler_seed}.npz'), ln_w=ln_w, ln_l=ln_l,
              ln_prior=lp, ln_q=ln_q, keys=keys, draws=draws.astype(np.float32), ln_bf=ln_bf, err=err, ess=ess,
-             constraint_fraction=frac)
+             constraint_fraction=frac, **post)
 
 
 def _report(result, label):
