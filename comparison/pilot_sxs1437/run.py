@@ -19,6 +19,10 @@ import sys
 # Before numpy/gwsurrogate load OpenMP: otherwise each NRHybSur worker starts one thread per core
 # (32 workers x 32 threads, ~100x slower). torch gets its 4 threads back below.
 os.environ['OMP_NUM_THREADS'] = '1'  # condor sets it to request_cpus, so not setdefault
+if '--arm' in sys.argv and sys.argv[sys.argv.index('--arm') + 1] in ('cpu', 'cpu_sampled'):
+    # nessai forks its pool after the set-up has run DANSur (numba's parallel taper, torch); with GNU OpenMP thread
+    # pools already started in the parent the forked workers abort, so keep numba off OpenMP (as pe_1437_fixed did)
+    os.environ['NUMBA_THREADING_LAYER'] = 'workqueue'
 import numpy as np
 
 REPO = '/lustre/ific.uv.es/ml/uv098/osvaldogramaxo/DANSur_HM_release'
@@ -52,7 +56,19 @@ parser.add_argument('--f-min', type=float, default=None,
 parser.add_argument('--hybridize', action='store_true',
                     help="DANSur: continue templates before the network's ~4000 M with the IMRPhenomT(HM) inspiral, "
                          "in both the batched and the script's bilby likelihood")
+parser.add_argument('--arm', default='thesis', choices=['thesis', 'matched', 'cpu', 'cpu_sampled'],
+                    help="thesis: batched, orbital phase marginalised, time_upsampling='auto', jitter_time=False (default). "
+                         "matched: batched with exactly bilby's likelihood (time + distance marginalised, time jitter, phase "
+                         "sampled, time_upsampling=1). cpu: standard bilby + nessai on CPU with that same likelihood "
+                         "(n_pool --workers), phase sampled [cpu_sampled]; cpu: the thesis's marginalisations (time, distance, exact "
+                         "orbital phase) on CPU with standard bilby + nessai and cpu_hm_likelihood.HMOrbitalPhaseLikelihood "
+                         "(with --check-only: validate it against bilby and the thesis likelihood instead of sampling)")
+parser.add_argument('--sampler-seed', type=int, default=None, help="the sampler's seed (default --seed)")
 args, _ = parser.parse_known_args()
+if args.arm in ('cpu', 'cpu_sampled'):
+    # nessai forks its pool after the set-up has run DANSur's network; with GNU OpenMP thread teams already
+    # started in the parent, the forked workers abort ("fork() called from a process already using GNU OpenMP")
+    torch.set_num_threads(1)
 MODES = [(2, 2), (3, 3), (2, 1), (4, 4), (3, 2), (5, 5), (4, 3)]  # as the script's gwsurrogate path
 
 _sur = None
@@ -113,6 +129,11 @@ def batched_run_sampler(likelihood, priors=None, outdir='.', label='label', **_)
         for ifo in likelihood.interferometers:
             ifo.minimum_frequency = args.f_min
     print('minimum frequency', [ifo.minimum_frequency for ifo in likelihood.interferometers], flush=True)
+    seed = args.seed if args.sampler_seed is None else args.sampler_seed
+    if args.arm == 'cpu_sampled':
+        return _cpu_run_sampler(likelihood, priors, outdir, label, injection, seed)
+    if args.arm == 'cpu':
+        return _cpu_hm_run_sampler(likelihood, priors, outdir, label, injection, seed)
     if args.approx == 'NRHybSur3dq8_gwsurrogate':
         _sur = gwsurrogate.LoadSurrogate('NRHybSur3dq8')
         pool = mp.get_context('fork').Pool(args.workers)  # before CUDA starts
@@ -124,15 +145,14 @@ def batched_run_sampler(likelihood, priors=None, outdir='.', label='label', **_)
     if args.check_only:
         raise SystemExit(0)
 
-    # time + distance marginalised (bilby), orbital phase marginalised (bilby_torch)
-    priors = bilby.gw.prior.BBHPriorDict(dictionary=dict(priors))
-    gps = injection['geocent_time']
-    priors['geocent_time'] = bilby.core.prior.Uniform(gps - 0.1, gps + 0.1, name='geocent_time')
-    likelihood = bilby.gw.likelihood.GravitationalWaveTransient(
-        likelihood.interferometers, likelihood.waveform_generator, priors=priors,
-        time_marginalization=True, distance_marginalization=True, jitter_time=False)
-    batched = BatchedLikelihood(likelihood, waveform, device=args.device, time_upsampling='auto',
-                                orbital_phase_marginalization=True)
+    # time + distance marginalised (bilby); orbital phase marginalised (bilby_torch) in the thesis arm
+    priors, likelihood = _td_likelihood(likelihood, priors, injection, jitter_time=args.arm == 'matched')
+    if args.arm == 'matched':  # exactly bilby's likelihood: phase sampled, bilby's time grid with jitter
+        batched = BatchedLikelihood(likelihood, waveform, device=args.device, time_upsampling=1,
+                                    orbital_phase_marginalization=False)
+    else:
+        batched = BatchedLikelihood(likelihood, waveform, device=args.device, time_upsampling='auto',
+                                    orbital_phase_marginalization=True)
     if args.evaluate:
         fixed = {k: v for k, v in priors.items() if isinstance(v, (float, int))}
         for i, path in enumerate(args.evaluate):
@@ -150,16 +170,131 @@ def batched_run_sampler(likelihood, priors=None, outdir='.', label='label', **_)
     label = f'{label}_{args.sampler}'
     common = dict(outdir=outdir, label=label, use_ratio=True, injection_parameters=injection)
     if args.sampler == 'nessai':  # the script's nessai settings (pe_1437_fixed)
-        sampler = BatchedNessai(batched, likelihood, priors, **common, seed=args.seed, flow_class='gwflowproposal',
-                                nlive=1000, min_samples=1000, stopping=0.1, pytorch_threads=4)
+        sampler = BatchedNessai(batched, likelihood, priors, **common, seed=seed, **NESSAI, pytorch_threads=4)
     else:
-        sampler = BatchedPocoMC(batched, likelihood, priors, **common, random_state=args.seed,
+        sampler = BatchedPocoMC(batched, likelihood, priors, **common, random_state=seed,
                                 n_effective=args.n_effective, n_active=args.n_effective // 2, n_total=5000)
     result = _run_sampler(likelihood, priors, sampler=sampler, outdir=outdir, label=label,
                                injection_parameters=injection,
                                conversion_function=batched.generate_all_bbh_parameters)
-    result.plot_corner(parameters=['chirp_mass', 'mass_ratio', 'chi_1', 'chi_2', 'luminosity_distance',
-                                   'theta_jn', 'psi', 'ra', 'dec'])
+    _report(result, label)
+
+
+NESSAI = dict(flow_class='gwflowproposal', nlive=1000, min_samples=1000, stopping=0.1)  # the script's (pe_1437_fixed)
+if os.environ.get('PILOT_SMOKE'):  # a short run, to test the set-up only
+    NESSAI.update(nlive=100, min_samples=100, stopping=50.0)
+
+
+def _td_likelihood(likelihood, priors, injection, jitter_time):
+    """bilby's GravitationalWaveTransient with time and distance marginalised, geocent_time prior +-0.1 s."""
+    priors = bilby.gw.prior.BBHPriorDict(dictionary=dict(priors))
+    gps = injection['geocent_time']
+    priors['geocent_time'] = bilby.core.prior.Uniform(gps - 0.1, gps + 0.1, name='geocent_time')
+    likelihood = bilby.gw.likelihood.GravitationalWaveTransient(
+        likelihood.interferometers, likelihood.waveform_generator, priors=priors,
+        time_marginalization=True, distance_marginalization=True, jitter_time=jitter_time)
+    return priors, likelihood
+
+
+def _cpu_run_sampler(likelihood, priors, outdir, label, injection, seed):
+    """The CPU reference: standard bilby + nessai (n_pool = --workers) with the matched arm's likelihood."""
+    torch.set_num_threads(1)  # one thread per pool worker
+    priors, likelihood = _td_likelihood(likelihood, priors, injection, jitter_time=True)
+    label = f'{label}_{args.sampler}'
+    injection = dict(injection, time_jitter=0.0)  # bilby converts the injection with the (jittered) likelihood too
+    result = _run_sampler(likelihood, priors, sampler='nessai', outdir=outdir, label=label, injection_parameters=injection,
+                          use_ratio=True, seed=seed, npool=args.workers, pytorch_threads=1, **NESSAI,
+                          conversion_function=bilby.gw.conversion.generate_all_bbh_parameters)
+    _report(result, label)
+
+
+def _cpu_hm_run_sampler(likelihood, priors, outdir, label, injection, seed):
+    """The CPU reference with the thesis's marginalisations: standard bilby + nessai (npool --workers) with
+    HMOrbitalPhaseLikelihood (time, distance and exact orbital phase marginalised); bilby's own reconstruction of
+    time and distance, after the likelihood draws the phase."""
+    import copy
+    from cpu_hm_likelihood import HMOrbitalPhaseLikelihood, dansur_mode_groups
+    torch.set_num_threads(1)
+    modes = ast.literal_eval(args.modes) if args.modes else MODES
+    mode_groups = dansur_mode_groups(DANSur(modes_list=modes, device='cpu', hybridize=args.hybridize))
+    base = bilby.gw.prior.BBHPriorDict(dictionary=dict(priors))
+    gps = injection['geocent_time']
+    base['geocent_time'] = bilby.core.prior.Uniform(gps - 0.1, gps + 0.1, name='geocent_time')
+    priors = copy.deepcopy(base)
+    hm = HMOrbitalPhaseLikelihood(likelihood.interferometers, likelihood.waveform_generator, priors, mode_groups)
+    if args.check_only:
+        _validate_cpu_hm(hm, likelihood, base, priors, injection, modes)
+        raise SystemExit(0)
+    label = f'{label}_{args.sampler}'
+    result = _run_sampler(hm, priors, sampler='nessai', outdir=outdir, label=label, injection_parameters=injection,
+                          use_ratio=True, seed=seed, npool=args.workers, pytorch_threads=1, **NESSAI,
+                          conversion_function=bilby.gw.conversion.generate_all_bbh_parameters)
+    _report(result, label)
+
+
+def _validate_cpu_hm(hm, likelihood, base, priors, injection, modes):
+    """HMOrbitalPhaseLikelihood against (1) bilby's time + distance marginalised likelihood at fixed phase, on
+    bilby's time grid; (2) for (2,2)-only models, bilby's own phase marginalisation, exact for (2,2); (3) the thesis
+    likelihood (bilby_torch, CPU, time_upsampling='auto', orbital phase marginalised); (4) itself on finer grids."""
+    import copy
+    import glob
+    rng = np.random.default_rng(0)
+    res = sorted(glob.glob('/lustre/ific.uv.es/ml/uv098/osvaldogramaxo/DANSur_HM_runs/thesis_hybrid_gpu/'
+                           '*/bilby/outdir_*/*_result.json'))
+    sampled = [k for k in base if k not in ('luminosity_distance', 'geocent_time', 'phase')
+               and not isinstance(base[k], (float, int, bilby.core.prior.Constraint))]
+    post = None
+    for path in res:  # posterior points of the matching thesis analysis (same model and modes)
+        r = bilby.core.result.read_in_result(path)
+        if all(k in r.posterior for k in sampled) and abs(r.injection_parameters['chirp_mass'] - injection['chirp_mass']) < 1e-6 \
+                and (('(2, 2)]' in path) == (modes == [(2, 2)])):
+            post = r.posterior
+            print('posterior points from', path, flush=True)
+            break
+    fixed = {k: float(priors[k]) for k in ('luminosity_distance', 'geocent_time')}  # bilby fixed them for sampling
+    points = [dict({k: float(post[k].iloc[i]) for k in sampled}, **fixed) for i in rng.choice(len(post), 8, replace=False)] \
+        if post is not None else []
+    draws = base.sample_subset_constrained(sampled, 4)
+    points += [dict({k: float(draws[k][i]) for k in sampled}, **fixed) for i in range(4)]
+    phases = rng.uniform(0, 2 * np.pi, len(points))
+
+    def make(**kw):
+        pr = copy.deepcopy(base)
+        return bilby.gw.likelihood.GravitationalWaveTransient(likelihood.interferometers, likelihood.waveform_generator,
+                                                              priors=pr, time_marginalization=True, jitter_time=False,
+                                                              distance_marginalization=True, **kw)
+    td = make()
+    hm.time_upsampling = 1
+    d1 = [hm.log_likelihood_ratio_at_phase(ph, p)[0] - td.log_likelihood_ratio(dict(p, phase=ph)) for p, ph in zip(points, phases)]
+    print(f'(1) vs bilby, time + distance at fixed phase, bilby grid: max |diff| {np.max(np.abs(d1)):.2e}', flush=True)
+    if modes == [(2, 2)]:
+        tdp = make(phase_marginalization=True)
+        d2 = [hm.log_likelihood_ratio(p) - tdp.log_likelihood_ratio(dict(p, phase=0.0)) for p in points]
+        print(f'(2) vs bilby phase marginalisation ((2,2) only, exact), bilby grid: max |diff| {np.max(np.abs(d2)):.2e}', flush=True)
+    hm.time_upsampling = 'auto'
+    own = np.array([hm.log_likelihood_ratio(p) for p in points])
+    batched = BatchedLikelihood(td, dansur_modes(DANSur(modes_list=modes, device='cpu', hybridize=args.hybridize)),
+                                device='cpu', time_upsampling='auto', orbital_phase_marginalization=True)
+    thesis = batched.log_likelihood_ratio({k: np.array([p[k] for p in points]) for k in points[0]})
+    print(f'(3) vs the thesis likelihood (bilby_torch, CPU): diff {np.array2string(own - thesis, precision=2)}; '
+          f'log L {own.min():.1f} .. {own.max():.1f}', flush=True)
+    hm.time_upsampling, hm.phase_points_per_snr = 64, 128
+    fine = np.array([hm.log_likelihood_ratio(p) for p in points])
+    print(f'(4) vs itself on finer grids (time x64, phase 128 / SNR): max |diff| {np.max(np.abs(own - fine)):.2e}', flush=True)
+    hm.time_upsampling, hm.phase_points_per_snr = 'auto', 32
+    import time as _time
+    t0 = _time.perf_counter()
+    for p in points[:4]:
+        hm.log_likelihood_ratio(p)
+    print(f'cost: {1e3 * (_time.perf_counter() - t0) / 4:.0f} ms per call (CPU, one thread)', flush=True)
+
+
+def _report(result, label):
+    try:
+        result.plot_corner(parameters=['chirp_mass', 'mass_ratio', 'chi_1', 'chi_2', 'luminosity_distance',
+                                       'theta_jn', 'psi', 'ra', 'dec'])
+    except Exception as e:  # noqa: BLE001  (e.g. too few samples): the result file is already saved
+        print('corner plot failed:', e, flush=True)
     print(f'{label}: ln BF {result.log_bayes_factor:.2f} +- {result.log_evidence_err:.2f}, '
           f'{result.num_likelihood_evaluations} evaluations, {len(result.posterior)} samples, '
           f'sampling {result.sampling_time:.0f} s', flush=True)
