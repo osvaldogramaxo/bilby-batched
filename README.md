@@ -18,7 +18,7 @@ likelihood's `generate_all_bbh_parameters` does bilby's post-processing in batch
 pip install "bilby-batched[nessai]"   # or [pocomc], or no extra for the likelihood only
 ```
 
-Until it is on PyPI, install from GitHub:
+To install the latest version from GitHub instead:
 
 ```bash
 pip install "bilby-batched[nessai] @ git+https://github.com/osvaldogramaxo/bilby-batched"
@@ -124,3 +124,20 @@ with time and distance marginalisation and ~2200 points/s with orbital phase too
 ## License
 
 MIT
+
+## Releasing
+
+`.github/workflows/release.yml` builds the package, runs `python -m bilby_batched.selfcheck cpu` on the built
+wheel, and publishes to PyPI when a version tag is pushed:
+
+```bash
+# bump `version` in pyproject.toml, commit, then
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The tag must match the version in `pyproject.toml`, or the release stops before publishing.
+
+One-time set-up (PyPI trusted publishing, no API token): on PyPI, *Your projects → Publishing → Add a pending
+publisher*, with project `bilby-batched`, owner `osvaldogramaxo`, repository `bilby-batched`, workflow
+`release.yml` and environment `pypi`. On GitHub, create the environment `pypi` under *Settings → Environments*;
+adding yourself as a required reviewer there makes every release wait for your approval.

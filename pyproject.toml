@@ -35,3 +35,6 @@ Repository = "https://github.com/osvaldogramaxo/bilby-batched"
 
 [tool.hatch.build.targets.wheel]
 packages = ["bilby_batched"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["comparison", ".github"]
