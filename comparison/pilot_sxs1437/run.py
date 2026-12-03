@@ -2,7 +2,7 @@
 
 Runs that script's main() unchanged (same PSDs, injection, priors and, for the same --seed,
 noise) and intercepts its bilby.run_sampler call: the likelihood is rebuilt with time and
-distance marginalisation, bilby_torch marginalises the orbital phase on the GPU, and pocoMC
+distance marginalisation, bilby_batched marginalises the orbital phase on the GPU, and pocoMC
 samples. Before sampling, the batched likelihood is checked against the script's own bilby
 likelihood at points near the injection and from the prior.
 
@@ -31,7 +31,7 @@ import gwsurrogate  # noqa: E402  (before torch)
 import bilby_run_injection as bri  # noqa: E402
 import bilby  # noqa: E402
 import torch  # noqa: E402
-from bilby_torch import BatchedLikelihood, BatchedNessai, BatchedPocoMC  # noqa: E402
+from bilby_batched import BatchedLikelihood, BatchedNessai, BatchedPocoMC  # noqa: E402
 from dansur.batched_waveform import dansur_modes  # noqa: E402
 from dansur.surrogate.sur_utils import DANSur  # noqa: E402
 from gwtools import Msuninsec  # noqa: E402
@@ -157,7 +157,7 @@ def batched_run_sampler(likelihood, priors=None, outdir='.', label='label', **_)
     if args.check_only:
         raise SystemExit(0)
 
-    # time + distance marginalised (bilby); orbital phase marginalised (bilby_torch) in the thesis arm
+    # time + distance marginalised (bilby); orbital phase marginalised (bilby_batched) in the thesis arm
     priors, likelihood = _td_likelihood(likelihood, priors, injection, jitter_time=args.arm == 'matched')
     if args.arm == 'matched':  # exactly bilby's likelihood: phase sampled, bilby's time grid with jitter
         batched = BatchedLikelihood(likelihood, waveform, device=args.device, time_upsampling=1,
@@ -259,7 +259,7 @@ def _cpu_hm_run_sampler(likelihood, priors, outdir, label, injection, seed):
 def _validate_cpu_hm(hm, likelihood, base, priors, injection, modes):
     """HMOrbitalPhaseLikelihood against (1) bilby's time + distance marginalised likelihood at fixed phase, on
     bilby's time grid; (2) for (2,2)-only models, bilby's own phase marginalisation, exact for (2,2); (3) the thesis
-    likelihood (bilby_torch, CPU, time_upsampling='auto', orbital phase marginalised); (4) itself on finer grids."""
+    likelihood (bilby_batched, CPU, time_upsampling='auto', orbital phase marginalised); (4) itself on finer grids."""
     import copy
     import glob
     rng = np.random.default_rng(0)
@@ -300,7 +300,7 @@ def _validate_cpu_hm(hm, likelihood, base, priors, injection, modes):
     batched = BatchedLikelihood(td, dansur_modes(DANSur(modes_list=modes, device='cpu', hybridize=args.hybridize)),
                                 device='cpu', time_upsampling='auto', orbital_phase_marginalization=True)
     thesis = batched.log_likelihood_ratio({k: np.array([p[k] for p in points]) for k in points[0]})
-    print(f'(3) vs the thesis likelihood (bilby_torch, CPU): diff {np.array2string(own - thesis, precision=2)}; '
+    print(f'(3) vs the thesis likelihood (bilby_batched, CPU): diff {np.array2string(own - thesis, precision=2)}; '
           f'log L {own.min():.1f} .. {own.max():.1f}', flush=True)
     hm.time_upsampling, hm.phase_points_per_snr = 64, 128
     fine = np.array([hm.log_likelihood_ratio(p) for p in points])

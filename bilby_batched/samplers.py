@@ -1,5 +1,5 @@
 """
-bilby samplers that evaluate the likelihood in batches with a bilby_torch.BatchedLikelihood:
+bilby samplers that evaluate the likelihood in batches with a bilby_batched.BatchedLikelihood:
 BatchedNessai (needs ``nessai``) and BatchedPocoMC (needs ``pocomc``).
 """
 import numpy as np

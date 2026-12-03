@@ -1,7 +1,7 @@
 """
 CPU reference likelihood for the thesis comparison: bilby's GravitationalWaveTransient, evaluated one point at a time
 in numpy, marginalised over arrival time, luminosity distance and, exactly for aligned-spin higher-mode models, the
-orbital phase. It is independent of bilby_torch's implementation and uses bilby's own pieces wherever possible:
+orbital phase. It is independent of bilby_batched's implementation and uses bilby's own pieces wherever possible:
 the detector response (get_detector_response), the time-marginalisation FFT, grid and time prior, and the
 distance-marginalisation lookup table (distance_marginalized_likelihood). For reconstruction it draws the phase
 itself, then calls bilby's own time and distance draws at that phase.

@@ -1,7 +1,7 @@
 # Sampler comparison
 
 A comparison of sampler-based parameter estimation methods for gravitational waves, all run on the
-same data, priors and batched likelihood (bilby_torch) and hardware. It measures accuracy against
+same data, priors and batched likelihood (bilby_batched) and hardware. It measures accuracy against
 reference posteriors, calibration across many injections, evidence and cost. The full plan is
 the "GW sampler comparison plan" document (https://claude.ai/artifact/3yUxcbtj1nrS1d46RfhJfB).
 
@@ -11,7 +11,7 @@ the "GW sampler comparison plan" document (https://claude.ai/artifact/3yUxcbtj1n
 
 | Sampler | Status |
 |---|---|
-| nessai, pocoMC | working (`bilby_torch.BatchedNessai`, `BatchedPocoMC`) |
+| nessai, pocoMC | working (`bilby_batched.BatchedNessai`, `BatchedPocoMC`) |
 | i-nessai | `BatchedNessai(..., importance_nested_sampler=True)` |
 | dynesty, nautilus, bilby_mcmc | to do: batched adapters |
 | flowMC, sharpy | to do: need a JAX waveform and likelihood with gradients |
@@ -24,7 +24,7 @@ It can use DANSur_HM (`--approx DANSur`, `--modes`, `--hybridize`) or NRHybSur3d
 (`--approx NRHybSur3dq8_gwsurrogate --workers N`). It also takes `--f-min` and `--n-effective`,
 `--check-only`, and `--evaluate` to score existing posteriors under another model.
 
-- `run.sh <run.py args>` builds a fresh environment from the DANSur_HM and bilby_torch trees, then runs
+- `run.sh <run.py args>` builds a fresh environment from the DANSur_HM and bilby_batched trees, then runs
   `run.py` in the current directory. The script deletes its outdir, so use a fresh directory per run.
 - `pack.sh N <args>` runs N copies on one GPU. `pack_both.sh <args>` runs one copy, then two, on the
   same GPU, to measure the gain from packing.

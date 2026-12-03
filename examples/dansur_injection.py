@@ -2,7 +2,7 @@
 Injection and recovery with DANSur_HM as the waveform, using nessai or pocoMC with the
 likelihood evaluated in batches (on a GPU with --device cuda).
 
-    pip install "bilby-torch[nessai]"    # or [pocomc]; plus DANSur_HM with dansur.batched_waveform
+    pip install "bilby-batched[nessai]"    # or [pocomc]; plus DANSur_HM with dansur.batched_waveform
     python examples/dansur_injection.py --device cuda --sampler nessai --outdir outdir_nessai
 
 --hybridize continues DANSur's templates before its ~4000 M network window with the IMRPhenomT(HM)
@@ -23,7 +23,7 @@ from dansur.batched_waveform import dansur_modes
 from dansur.bilby_source import _default_model, dansur_binary_black_hole
 from dansur.surrogate import DANSur
 
-from bilby_torch import BatchedLikelihood, BatchedNessai, BatchedPocoMC
+from bilby_batched import BatchedLikelihood, BatchedNessai, BatchedPocoMC
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--device", default="cpu")

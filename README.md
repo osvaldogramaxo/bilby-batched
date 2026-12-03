@@ -1,4 +1,4 @@
-# bilby_torch
+# bilby_batched
 
 Batched gravitational-wave likelihoods for [bilby](https://git.ligo.org/lscsoft/bilby),
 evaluated in [PyTorch](https://pytorch.org) on CPU or GPU, and samplers that use them.
@@ -15,13 +15,13 @@ likelihood's `generate_all_bbh_parameters` does bilby's post-processing in batch
 ## Install
 
 ```bash
-pip install "bilby-torch[nessai]"   # or [pocomc], or no extra for the likelihood only
+pip install "bilby-batched[nessai]"   # or [pocomc], or no extra for the likelihood only
 ```
 
 Until it is on PyPI, install from GitHub:
 
 ```bash
-pip install "bilby-torch[nessai] @ git+https://github.com/osvaldogramaxo/bilby_torch"
+pip install "bilby-batched[nessai] @ git+https://github.com/osvaldogramaxo/bilby-batched"
 ```
 
 ## The waveform
@@ -43,7 +43,7 @@ For an aligned-spin model with higher modes, H_m = Σ_l ₋₂Y_lm(θ_jn, π/2) 
 dependence on the phase is not of this form can return `{0: h₊ − i h×}` at the given phase
 and use the likelihood without orbital-phase marginalisation.
 
-`bilby_torch.selfcheck` has a toy example (`toy_source` and its batched `toy_waveform`).
+`bilby_batched.selfcheck` has a toy example (`toy_source` and its batched `toy_waveform`).
 [DANSur_HM](https://github.com/osvaldogramaxo/DANSur_HM) is a real one: pass
 `dansur.batched_waveform.dansur_modes(DANSur(device=..., hybridize=True))`, where `hybridize`
 continues the templates before the network's ~4000 M window with an IMRPhenomT(HM) inspiral.
@@ -53,7 +53,7 @@ See `examples/dansur_injection.py`.
 
 ```python
 import bilby
-from bilby_torch import BatchedLikelihood, BatchedNessai
+from bilby_batched import BatchedLikelihood, BatchedNessai
 
 likelihood = bilby.gw.likelihood.GravitationalWaveTransient(
     interferometers, waveform_generator, priors=priors,
@@ -96,7 +96,7 @@ models, and reference frames or time references other than the sky frame and geo
 ## Checks
 
 ```bash
-python -m bilby_torch.selfcheck [cpu|cuda]
+python -m bilby_batched.selfcheck [cpu|cuda]
 ```
 
 compares the batched likelihood with bilby's for each combination of time and distance
@@ -111,7 +111,7 @@ runs the same checks for any aligned-spin BBH model. `examples/dansur_check.py [
 - `examples/dansur_check.py`: the checks above for DANSur_HM.
 - `comparison/`: a comparison of samplers on the batched likelihood (plan, pilot runs and results).
 
-The examples need DANSur_HM installed; bilby_torch itself does not depend on it.
+The examples need DANSur_HM installed; bilby_batched itself does not depend on it.
 
 ## Performance
 

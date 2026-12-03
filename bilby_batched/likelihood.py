@@ -13,7 +13,7 @@ optionally also marginalised over the orbital phase (exactly, for higher modes);
 post-processing of the samples in batches too (reconstructing the marginalised parameters,
 per-detector log likelihoods and SNRs).
 
-Check against bilby:  python -m bilby_torch.selfcheck [cpu|cuda]
+Check against bilby:  python -m bilby_batched.selfcheck [cpu|cuda]
 """
 import numpy as np
 import torch
@@ -100,7 +100,7 @@ class BatchedLikelihood:
         higher modes: the strain is a trigonometric polynomial in the phase (above), so
         it is built once per point and the phase is integrated on a grid of
         ~phase_points_per_snr * SNR points. The 'phase' parameter is then ignored;
-        the samplers in bilby_torch.samplers fix it in the priors.
+        the samplers in bilby_batched.samplers fix it in the priors.
     time_upsampling: with time marginalisation, sum over arrival times on a grid this many
         times finer than bilby's (spacing 2 / sampling_frequency, ~1 ms at 2048 Hz), or
         'auto': the power of 2 >= the matched-filter SNR (per chunk, up to 64). bilby's grid

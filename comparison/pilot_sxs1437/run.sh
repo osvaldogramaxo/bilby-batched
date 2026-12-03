@@ -2,7 +2,7 @@
 # Batched pocoMC PE of the SXS:BBH:1437 injection (see run.py). Usage: run.sh <run.py args...>
 set -euo pipefail
 REPO=/lustre/ific.uv.es/ml/uv098/osvaldogramaxo/DANSur_HM_release
-BT=/lustre/ific.uv.es/ml/uv098/osvaldogramaxo/bilby_torch
+BT=/lustre/ific.uv.es/ml/uv098/osvaldogramaxo/bilby_batched
 VENV=$(mktemp -d)/venv
 trap 'rm -rf "$(dirname "$VENV")"' EXIT
 uv venv -q -p 3.12 "$VENV"

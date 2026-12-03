@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "bilby-torch"
+name = "bilby-batched"
 version = "0.1.0"
 description = "Batched bilby gravitational-wave likelihoods in torch (CPU/GPU), with time, distance and orbital-phase marginalisation, for nessai and pocoMC"
 readme = "README.md"
@@ -31,7 +31,7 @@ nessai = ["nessai>=0.15"]
 pocomc = ["pocomc>=1.2"]
 
 [project.urls]
-Repository = "https://github.com/osvaldogramaxo/bilby_torch"
+Repository = "https://github.com/osvaldogramaxo/bilby-batched"
 
 [tool.hatch.build.targets.wheel]
-packages = ["bilby_torch"]
+packages = ["bilby_batched"]

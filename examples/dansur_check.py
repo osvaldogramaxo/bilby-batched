@@ -1,5 +1,5 @@
 """
-bilby_torch.selfcheck with DANSur_HM: the batched likelihood with dansur_modes against bilby's
+bilby_batched.selfcheck with DANSur_HM: the batched likelihood with dansur_modes against bilby's
 GravitationalWaveTransient with DANSur's bilby source model, dansur_binary_black_hole.
 This also checks that DANSur's two template paths (bilby_source.model_gen_func and
 batched_waveform.dansur_modes) place the templates identically.
@@ -16,7 +16,7 @@ from dansur.batched_waveform import dansur_modes
 from dansur.bilby_source import _default_model, dansur_binary_black_hole
 from dansur.surrogate import DANSur
 
-from bilby_torch.selfcheck import run
+from bilby_batched.selfcheck import run
 
 device = next((a for a in sys.argv[1:] if not a.startswith('--')), 'cpu')
 hybridize = '--hybridize' in sys.argv

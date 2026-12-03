@@ -4,7 +4,7 @@ injection, for each combination of time and distance marginalisation; the post-p
 (SNRs, per-detector log likelihoods, time and distance draws) against bilby's; and the
 orbital phase marginalisation against brute-force integration over the phase.
 
-    python -m bilby_torch.selfcheck [cpu|cuda]
+    python -m bilby_batched.selfcheck [cpu|cuda]
 
 runs it with a toy waveform (run() takes any bilby source model and its batched version).
 """
@@ -16,7 +16,7 @@ import bilby
 import numpy as np
 from bilby.gw.conversion import convert_to_lal_binary_black_hole_parameters
 
-from bilby_torch import BatchedLikelihood
+from bilby_batched import BatchedLikelihood
 
 
 def toy_modes(time_array, mass_1, mass_2, chi_1, chi_2, luminosity_distance, theta_jn):
@@ -70,7 +70,7 @@ def run(source_model, waveform, device='cpu', tol=1e-8):
     ifos.inject_signal(waveform_generator=wfg, parameters=injection, raise_error=False)
     for ifo in ifos:
         ifo.minimum_frequency = 20
-    lookup = os.path.join(tempfile.gettempdir(), 'bilby_torch_selfcheck_distance_lookup.npz')
+    lookup = os.path.join(tempfile.gettempdir(), 'bilby_batched_selfcheck_distance_lookup.npz')
 
     def make_priors():
         priors = bilby.gw.prior.BBHPriorDict(aligned_spin=True)
