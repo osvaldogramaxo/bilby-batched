@@ -43,11 +43,33 @@ For an aligned-spin model with higher modes, H_m = Σ_l ₋₂Y_lm(θ_jn, π/2) 
 dependence on the phase is not of this form can return `{0: h₊ − i h×}` at the given phase
 and use the likelihood without orbital-phase marginalisation.
 
+With a frequency-domain generator (`frequency_domain_source_model`), the waveform is
+`waveform(parameters, frequencies) -> {m: (P_m, C_m)}` instead, on the generator's
+`frequency_array`, such that h̃₊ = Σ_m P_m exp(−i m φ) and h̃× = Σ_m C_m exp(−i m φ), in bilby's
+normalisation (`{0: (h̃₊, h̃×)}` at the given phase otherwise).
+
+### LAL waveforms
+
+`bilby_batched.waveforms` builds these for bilby's `lal_binary_black_hole`, from the generator's
+`waveform_arguments`, evaluating LAL one point at a time (optionally over a `multiprocessing` pool):
+
+- `lal_modes(waveform_arguments, pool=...)`: the modes of an aligned-spin approximant with higher
+  modes that LAL can return mode by mode (e.g. IMRPhenomXHM), so the orbital phase can be
+  marginalised exactly. They reproduce bilby's polarisations for the same `waveform_arguments`.
+- `pointwise(lal_binary_black_hole, waveform_arguments, pool=...)`: any approximant, precessing ones
+  included, at the sampled phase (without orbital-phase marginalisation). `pointwise` works for any
+  bilby source model.
+
+`lal_modes` takes ~5–10 ms per point for IMRPhenomXHM (4 s at 2048 Hz), so a pool of 8–16 processes
+keeps pace with the batched likelihood on a GPU.
+
 `bilby_batched.selfcheck` has a toy example (`toy_source` and its batched `toy_waveform`).
 [DANSur_HM](https://github.com/osvaldogramaxo/DANSur_HM) is a real one: pass
 `dansur.batched_waveform.dansur_modes(DANSur(device=..., hybridize=True))`, where `hybridize`
 continues the templates before the network's ~4000 M window with an IMRPhenomT(HM) inspiral.
-See `examples/dansur_injection.py`.
+See `examples/dansur_injection.py`. `examples/nrhybsur_injection.py` does the same for NRHybSur3dq8 through
+gwsurrogate, which evaluates one waveform at a time on the CPU: its batched waveform spreads each batch over
+a pool of processes. `examples/phenomxhm_injection.py` uses IMRPhenomXHM through `lal_modes`.
 
 ## Usage
 
@@ -90,8 +112,8 @@ same way; its keyword arguments go to `pocomc.Sampler` and its `run()`.
 - `chunk_size` (default 512) sets how many points are evaluated together; lower it if GPU
   memory runs out.
 
-Not supported: calibration models, bilby's `phase_marginalization`, frequency-domain source
-models, and reference frames or time references other than the sky frame and geocentre.
+Not supported: calibration models, bilby's `phase_marginalization`, and reference frames or time
+references other than the sky frame and geocentre.
 
 ## Checks
 
@@ -102,16 +124,22 @@ python -m bilby_batched.selfcheck [cpu|cuda]
 compares the batched likelihood with bilby's for each combination of time and distance
 marginalisation, the reconstructed SNRs, per-detector log likelihoods and time and distance
 draws with bilby's, and the orbital phase marginalisation with brute-force integration over
-the phase. With the toy waveform everything agrees to ~1e-12 in log L. `selfcheck.run(source_model, waveform)`
+the phase. It runs a toy time-domain waveform (everything agrees to ~1e-12 in log L), then
+IMRPhenomXHM through `lal_modes` against bilby's own `lal_binary_black_hole`, and through
+`pointwise`. `selfcheck.run(source_model, waveform)`
 runs the same checks for any aligned-spin BBH model. `examples/dansur_check.py [cpu|cuda] [--hybridize]` runs them for DANSur_HM.
 
 ## Examples and the sampler comparison
 
 - `examples/dansur_injection.py`: injection and recovery with DANSur_HM, with nessai, i-nessai or pocoMC.
 - `examples/dansur_check.py`: the checks above for DANSur_HM.
+- `examples/nrhybsur_injection.py`: injection and recovery with NRHybSur3dq8 (gwsurrogate); `--check` runs the
+  checks above for it, after comparing its mode sum with gwsurrogate's own waveform.
+- `examples/phenomxhm_injection.py`: injection and recovery with IMRPhenomXHM (LAL, `lal_modes`).
 - `comparison/`: a comparison of samplers on the batched likelihood (plan, pilot runs and results).
 
-The examples need DANSur_HM installed; bilby_batched itself does not depend on it.
+The DANSur and NRHybSur3dq8 examples need DANSur_HM or gwsurrogate installed; bilby_batched itself
+depends on neither.
 
 ## Performance
 

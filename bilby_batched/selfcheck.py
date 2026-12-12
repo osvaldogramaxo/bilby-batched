@@ -6,7 +6,9 @@ orbital phase marginalisation against brute-force integration over the phase.
 
     python -m bilby_batched.selfcheck [cpu|cuda]
 
-runs it with a toy waveform (run() takes any bilby source model and its batched version).
+runs it with a toy time-domain waveform, then with IMRPhenomXHM (bilby's lal_binary_black_hole) through
+bilby_batched.waveforms: its modes (lal_modes, against bilby's own polarisations) and point by point
+(pointwise). run() takes any bilby source model and its batched version.
 """
 import os
 import sys
@@ -51,9 +53,12 @@ def toy_waveform(parameters, times):
     return toy_modes(times, **{k: parameters[k] for k in keys})
 
 
-def run(source_model, waveform, device='cpu', tol=1e-8):
-    """Run the checks for a bilby time-domain source model of an aligned-spin BBH and its
-    batched version `waveform` (see BatchedLikelihood); tol: relative tolerance on log L."""
+def run(source_model, waveform, device='cpu', tol=1e-8, frequency_domain=False, waveform_arguments=None,
+        orbital_phase=True):
+    """Run the checks for a bilby source model of an aligned-spin BBH (time domain, or frequency domain with
+    frequency_domain=True; waveform_arguments for its generator) and its batched version `waveform` (see
+    BatchedLikelihood); tol: relative tolerance on log L. orbital_phase=False skips the orbital-phase
+    marginalisation checks, for a waveform evaluated at the phase ({0: ...})."""
     bilby.core.utils.logger.setLevel('ERROR')
     bilby.core.utils.random.seed(0)  # the noise realisation
     rng = np.random.default_rng(1)
@@ -62,8 +67,8 @@ def run(source_model, waveform, device='cpu', tol=1e-8):
                      theta_jn=0.8, phase=1.3, ra=1.2, dec=-0.4, psi=0.6, geocent_time=t_c)
     wfg = bilby.gw.WaveformGenerator(
         duration=duration, sampling_frequency=fs, start_time=t_c + 2 - duration,
-        time_domain_source_model=source_model,
-        parameter_conversion=convert_to_lal_binary_black_hole_parameters)
+        parameter_conversion=convert_to_lal_binary_black_hole_parameters, waveform_arguments=waveform_arguments,
+        **{('frequency' if frequency_domain else 'time') + '_domain_source_model': source_model})
     ifos = bilby.gw.detector.InterferometerList(['H1', 'L1', 'V1'])
     ifos.set_strain_data_from_power_spectral_densities(
         sampling_frequency=fs, duration=duration, start_time=t_c + 2 - duration)
@@ -164,17 +169,12 @@ def run(source_model, waveform, device='cpu', tol=1e-8):
         near = {k: np.repeat(v[-1:], 4) for k, v in samples.items()}
         near['chirp_mass'] = near['chirp_mass'] + rng.normal(0, 0.05, 4)
         near['theta_jn'] = near['theta_jn'] + rng.normal(0, 0.2, 4)
-        n_phi = 2048
-        grid = {k: np.repeat(v, n_phi) for k, v in near.items()}
-        grid['phase'] = np.tile(np.linspace(0, 2 * np.pi, n_phi, endpoint=False), 4)
-        brute = batched.log_likelihood_ratio(grid).reshape(4, n_phi)
-        brute = np.logaddexp.reduce(brute, axis=1) - np.log(n_phi)
         if 'time' in marg:
             # bilby's ~1 ms time grid is coarse for a loud signal: log L moves with the jitter;
             # upsampled it converges and stops depending on it
             jitter = {k: np.repeat(v[-1:], 9) for k, v in near.items()}
             jitter['time_jitter'] = np.linspace(-0.5, 0.5, 9) * reference._delta_tc
-            for phase_marg in (False, True):
+            for phase_marg in (False, True) if orbital_phase else (False,):
                 coarse, fine, finer = (batched_likelihood(reference, time_upsampling=u,
                                                           orbital_phase_marginalization=phase_marg)
                                        .log_likelihood_ratio(jitter) for u in (1, 'auto', 128))
@@ -182,6 +182,13 @@ def run(source_model, waveform, device='cpu', tol=1e-8):
                 print(f'{"":34s} log L spread over the jitter range{label}: {np.ptp(coarse):.2f} on '
                       f'bilby\'s grid, {np.ptp(fine):.1e} with time_upsampling="auto"')
                 check(fine, finer, f'  time upsampling auto vs x128{label}', atol=1e-4)  # quadrature convergence
+        if not orbital_phase:
+            continue
+        n_phi = 2048
+        grid = {k: np.repeat(v, n_phi) for k, v in near.items()}
+        grid['phase'] = np.tile(np.linspace(0, 2 * np.pi, n_phi, endpoint=False), 4)
+        brute = batched.log_likelihood_ratio(grid).reshape(4, n_phi)
+        brute = np.logaddexp.reduce(brute, axis=1) - np.log(n_phi)
         marginal = batched_likelihood(reference, orbital_phase_marginalization=True)
         check(marginal.log_likelihood_ratio(near), brute, f'  + orbital phase (vs brute force)')
         drawn = marginal.sample_orbital_phase({k: np.repeat(v[-1:], 400) for k, v in near.items()}, rng=0)
@@ -191,4 +198,20 @@ def run(source_model, waveform, device='cpu', tol=1e-8):
 
 
 if __name__ == '__main__':
-    run(toy_source, toy_waveform, device=sys.argv[1] if len(sys.argv) > 1 else 'cpu')
+    from bilby.gw.source import lal_binary_black_hole
+
+    from bilby_batched.waveforms import lal_modes, pointwise
+    device = sys.argv[1] if len(sys.argv) > 1 else 'cpu'
+    print('toy time-domain waveform')
+    run(toy_source, toy_waveform, device=device)
+    xhm = dict(waveform_approximant='IMRPhenomXHM', reference_frequency=20.0, minimum_frequency=20.0)
+    # IMRPhenomXHM is sensitive to the last bits of its inputs at some parameters: bilby converts parameters one
+    # point at a time and the batched likelihood a whole array at once, which can round the masses differently by
+    # 1 ulp and change the waveform by up to ~2e-6; and LAL's modes and polarisations (bilby's reference) differ by
+    # ~1e-8 typically, up to ~1e-5 (relative L2 norm, at 200-300 Hz). The tolerance allows for both
+    print('IMRPhenomXHM modes (lal_modes) against bilby\'s lal_binary_black_hole')
+    run(lal_binary_black_hole, lal_modes(xhm, device=device), device=device, tol=1e-5, frequency_domain=True,
+        waveform_arguments=xhm)
+    print('IMRPhenomXHM point by point (pointwise)')
+    run(lal_binary_black_hole, pointwise(lal_binary_black_hole, xhm, device=device), device=device,
+        tol=1e-5, frequency_domain=True, waveform_arguments=xhm, orbital_phase=False)

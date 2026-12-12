@@ -80,7 +80,7 @@ class BatchedLikelihood:
     """
     Log-likelihood ratio of bilby's GravitationalWaveTransient for many parameter points at once.
 
-    likelihood: the equivalent bilby GravitationalWaveTransient (with a time-domain
+    likelihood: the equivalent bilby GravitationalWaveTransient (with a time- or frequency-domain
         waveform generator) and the marginalisations wanted: time_marginalization and/or
         distance_marginalization (with priors); bilby's phase_marginalization (exact
         only for the (2,2) mode) is not supported. Time, distance, settings and lookup
@@ -95,6 +95,12 @@ class BatchedLikelihood:
         aligned-spin model with higher modes, H_m = sum_l Y_lm(theta_jn, pi/2) h_lm.
         A model whose phase dependence is not of this form can return {0: h_plus - i h_cross}
         evaluated at parameters['phase'] (without orbital_phase_marginalization).
+        With a frequency-domain generator, the batched frequency_domain_source_model instead:
+        waveform(parameters, frequencies) -> {m: (P_m, C_m)}, frequencies the generator's
+        frequency_array, P_m and C_m complex (n, len(frequencies)), such that
+            h~_plus = sum_m P_m exp(-i m phase),   h~_cross = sum_m C_m exp(-i m phase)
+        in bilby's normalisation and time convention ({0: (h~_plus, h~_cross)} at the phase
+        otherwise). bilby_batched.waveforms has these for LAL approximants.
     device: where the likelihood is evaluated, e.g. 'cpu' or 'cuda'.
     orbital_phase_marginalization: also marginalise over the orbital phase, exactly for
         higher modes: the strain is a trigonometric polynomial in the phase (above), so
@@ -126,6 +132,7 @@ class BatchedLikelihood:
         self.likelihood = likelihood
         self.waveform_generator = likelihood.waveform_generator
         self.waveform = waveform
+        self.frequency_domain = self.waveform_generator.frequency_domain_source_model is not None
         self.device = torch.device(device)
         self.chunk_size = chunk_size
         self.orbital_phase_marginalization = orbital_phase_marginalization
@@ -252,25 +259,34 @@ class BatchedLikelihood:
         """FFT of (h+, hx), (n, J, F): the orbital-phase basis (J = 2 len(ks)) if basis, else
         (J = 1) at p['phase']. Returns ks, hp, hc."""
         dev = self.device
-        # h+ - i hx = sum_m H_m exp(-i m phi): grouping +-k,
-        # (h+, hx) = sum_k cos(k phi) basis_ck + sin(k phi) basis_sk
+        fd = self.frequency_domain
+        wfg = self.waveform_generator
         Hp, Hn = {}, {}
-        for m, h in self.waveform(p, self.waveform_generator.time_array).items():
-            (Hp if m >= 0 else Hn)[abs(m)] = torch.as_tensor(h, device=dev)
+        for m, h in self.waveform(p, wfg.frequency_array if fd else wfg.time_array).items():
+            h = tuple(torch.as_tensor(x, device=dev) for x in h) if fd else torch.as_tensor(h, device=dev)
+            (Hp if m >= 0 else Hn)[abs(m)] = h
         ks = sorted(set(Hp) | set(Hn))
+        # grouping +-k: (h+, hx) = sum_k cos(k phi) basis_ck + sin(k phi) basis_sk
         plus, cross = [], []
         for k in ks:
-            hp, hn = Hp.pop(k, 0), Hn.pop(k, 0)
-            S, D = hp + hn, hp - hn
-            plus += [S.real, D.imag]
-            cross += [-S.imag, D.real]
+            if fd:  # P_k e^{-ik phi} + P_-k e^{ik phi} = (P_k + P_-k) cos k phi - i (P_k - P_-k) sin k phi, likewise C
+                (pp, cp), (pn, cn) = Hp.pop(k, (0, 0)), Hn.pop(k, (0, 0))
+                plus += [pp + pn, -1j * (pp - pn)]
+                cross += [cp + cn, -1j * (cp - cn)]
+            else:  # h+ - i hx = sum_m H_m exp(-i m phi)
+                hp, hn = Hp.pop(k, 0), Hn.pop(k, 0)
+                S, D = hp + hn, hp - hn
+                plus += [S.real, D.imag]
+                cross += [-S.imag, D.real]
         if basis:
             plus, cross = torch.stack(plus, 1), torch.stack(cross, 1)  # (n, J, T), J = 2 len(ks)
         else:
             w = _harmonics(ks, torch.as_tensor(p['phase'], device=dev))  # (n, J)
             plus = sum(w[:, j, None] * b for j, b in enumerate(plus))[:, None]
             cross = sum(w[:, j, None] * b for j, b in enumerate(cross))[:, None]
-        fs = self.waveform_generator.sampling_frequency
+        if fd:
+            return ks, plus, cross
+        fs = wfg.sampling_frequency
         return ks, torch.fft.rfft(plus) / fs, torch.fft.rfft(cross) / fs
 
     def _detector_signals(self, p, hp, hc):
