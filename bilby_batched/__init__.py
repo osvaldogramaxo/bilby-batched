@@ -3,4 +3,4 @@ from .likelihood import BatchedLikelihood
 from .samplers import BatchedNessai, BatchedPocoMC
 
 __all__ = ["BatchedLikelihood", "BatchedNessai", "BatchedPocoMC"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

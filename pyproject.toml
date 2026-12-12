@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bilby-batched"
-version = "0.1.0"
+version = "0.2.0"
 description = "Batched bilby gravitational-wave likelihoods in torch (CPU/GPU), with time, distance and orbital-phase marginalisation, for nessai and pocoMC"
 readme = "README.md"
 license = {file = "LICENSE"}
