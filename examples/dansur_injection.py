@@ -59,7 +59,7 @@ ifos.inject_signal(waveform_generator=waveform_generator, parameters=injection, 
 for ifo in ifos:
     ifo.minimum_frequency = minimum_frequency
 
-# Aligned spins within DANSur's range (|chi| <= 0.8), q = m1/m2 <= 5
+# Aligned spins within DANSur's range (|chi| <= 0.8, q = m1/m2 <= 8); this example's prior stops at q = 5
 priors = bilby.gw.prior.BBHPriorDict(aligned_spin=True)
 priors["chirp_mass"] = bilby.gw.prior.UniformInComponentsChirpMass(22, 35)
 priors["mass_ratio"] = bilby.gw.prior.UniformInComponentsMassRatio(0.2, 1)

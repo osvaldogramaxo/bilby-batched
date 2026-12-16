@@ -36,7 +36,7 @@ from dansur.batched_waveform import dansur_modes  # noqa: E402
 from dansur.surrogate.sur_utils import DANSur  # noqa: E402
 from gwtools import Msuninsec  # noqa: E402
 
-torch.set_num_threads(4)  # pocoMC ignores pytorch_threads (only nessai reads it)
+torch.set_num_threads(4)  # pocoMC sets its own thread count from pytorch_threads (passed below; its default is 1)
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--approx', default='DANSur')
@@ -192,7 +192,7 @@ def batched_run_sampler(likelihood, priors=None, outdir='.', label='label', **_)
         else:
             sampler = BatchedNessai(batched, likelihood, priors, **common, seed=seed, **NESSAI, pytorch_threads=4)
     else:
-        sampler = BatchedPocoMC(batched, likelihood, priors, **common, random_state=seed,
+        sampler = BatchedPocoMC(batched, likelihood, priors, **common, random_state=seed, pytorch_threads=4,
                                 n_effective=args.n_effective, n_active=args.n_effective // 2, n_total=5000)
     result = _run_sampler(likelihood, priors, sampler=sampler, outdir=outdir, label=label,
                                injection_parameters=injection,

@@ -37,4 +37,4 @@ Repository = "https://github.com/osvaldogramaxo/bilby-batched"
 packages = ["bilby_batched"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["comparison", ".github"]
+exclude = ["comparison", ".github", ".claude"]
