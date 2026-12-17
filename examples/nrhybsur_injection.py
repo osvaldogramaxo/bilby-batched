@@ -17,7 +17,10 @@ bilby_batched.selfcheck with this model (batched likelihood against bilby's, pos
 """
 import os
 
-os.environ["OMP_NUM_THREADS"] = "1"  # before numpy loads OpenMP: one thread per worker process
+# Before numpy is imported: one BLAS/OpenMP thread per worker process. HTCondor (and some other batch systems)
+# set OPENBLAS_NUM_THREADS etc. to the requested CPUs, and OpenBLAS reads that before OMP_NUM_THREADS.
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[_v] = "1"
 import argparse
 import multiprocessing as mp
 
