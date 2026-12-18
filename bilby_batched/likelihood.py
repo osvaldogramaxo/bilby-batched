@@ -113,6 +113,10 @@ class BatchedLikelihood:
         is far coarser than the time resolution of a loud signal (the marginalised likelihood
         then depends strongly on time_jitter); upsampled, the sum converges and
         jitter_time=False can be used. 1 (default) reproduces bilby.
+    peak_window: with time upsampling U >= 16 (loud points), evaluate the fine time grid only
+        within +-2 of bilby's grid steps (~2 ms) of each point's own peak, where everything
+        within exp(-40) of the integral lies at these SNRs (the peak is ~2 ms / SNR wide).
+        A point with another maximum on bilby's grid that comes close is done on the full grid.
     chunk_size: points evaluated together; lower it if GPU memory runs out.
 
     log_likelihood_ratio(parameters) takes a dict of equal-length arrays with the
@@ -120,7 +124,8 @@ class BatchedLikelihood:
     """
 
     def __init__(self, likelihood, waveform, device='cpu', chunk_size=512,
-                 orbital_phase_marginalization=False, phase_points_per_snr=16, time_upsampling=1):
+                 orbital_phase_marginalization=False, phase_points_per_snr=16, time_upsampling=1,
+                 peak_window=True):
         if likelihood.phase_marginalization:
             raise NotImplementedError("bilby's phase_marginalization is exact only for the (2,2) mode; "
                                       "use orbital_phase_marginalization=True instead")
@@ -137,6 +142,7 @@ class BatchedLikelihood:
         self.chunk_size = chunk_size
         self.orbital_phase_marginalization = orbital_phase_marginalization
         self.phase_points_per_snr = phase_points_per_snr
+        self.peak_window = peak_window
         dev = self.device
 
         self.time_marginalization = likelihood.time_marginalization
@@ -332,6 +338,42 @@ class BatchedLikelihood:
         offsets = np.arange(U) * self.likelihood._delta_tc / U
         return Z if U == 1 else torch.stack([Z] + [self._time_shifted(products, o) for o in offsets[1:]], -1).flatten(-2)
 
+    WINDOW = 2  # half-width of the peak window, in bilby's time steps
+
+    def _window_centres(self, ks, G, Z, bound2):
+        """Each point's peak on bilby's grid, the best log L reached at 64 orbital phases (a value some
+        cell attains), and whether it needs the full grid: a column outside its window whose upper bound
+        (bound2 / 2, over all phases) comes within 40 + 10% of that value, or a window leaving the grid.
+        The 10% covers what the bound can gain between bilby's grid points."""
+        K, T = self.WINDOW, Z.shape[2]
+        W = _harmonics(ks, torch.linspace(0, 2 * np.pi, 65, dtype=torch.float64, device=Z.device)[:-1])
+        hh = torch.einsum('pj,njk,pk->np', W, G, W)
+        reach = (torch.einsum('pj,njt->npt', W, Z) - hh[:, :, None] / 2).amax(dim=1)   # (n, T)
+        centre = reach.argmax(dim=1)
+        floor = reach.gather(1, centre[:, None])
+        outside = (torch.arange(T, device=Z.device)[None, :] - centre[:, None]).abs() > K
+        full = ((bound2 / 2 >= floor - 40 - 0.1 * floor.abs()) & outside).any(dim=1)
+        full |= (centre < K) | (centre >= T - K)
+        return centre, full.cpu().numpy()
+
+    def _windowed(self, p, products, centre, U):
+        """Z (n, J, C) and log weights (n, C) on the fine grid (U per bilby step) of each point's window,
+        columns ordered as in _upsampled. A shared (F, C) matrix of time shifts applied to each point's
+        integrand, after a per-point shift to its window: one matrix product instead of U - 1 FFTs."""
+        n, K, dt = len(centre), self.WINDOW, self.likelihood._delta_tc
+        start = centre - K                                                    # first bilby column of the window
+        tau = torch.as_tensor((np.arange(-K, K + 1)[:, None] + np.arange(U)[None, :] / U).ravel() * dt + K * dt,
+                              device=self.device)                            # (C,), from the window's start
+        k0 = torch.as_tensor(self._tidx, device=self.device)[start]          # its fft index, (n,)
+        Z = 0.0
+        for ifo, product in products:
+            ramp = torch.exp(-2j * np.pi * k0[:, None].double() * ifo['fft_index'][None, :].double() / ifo['n_fft'])
+            shifts = torch.exp(-2j * np.pi * ifo['f_keep'][:, None] * tau[None, :])  # (F, C)
+            Z = Z + ((product * ramp[:, None, :]) @ shifts).real                 # (n, J, C)
+        _, log_w = self._time_grid(p, U, n)                                       # (n, T U)
+        cols = (start * U)[:, None] + torch.arange(tau.shape[0], device=self.device)[None, :]
+        return Z, log_w.gather(1, cols)
+
     def _time_grid(self, p, U, n):
         """Arrival times of the columns of _upsampled (numpy, (1 or n, T U)) and their log
         weights prior(t) * spacing, (n, T U)"""
@@ -415,7 +457,7 @@ class BatchedLikelihood:
                                        [(ifo, product[i]) for ifo, product in products], u, m, draw_phase)
         return out
 
-    def _integrate(self, p, ks, G, G_pinv, Z, products, U, n_phi, draw_phase):
+    def _integrate(self, p, ks, G, G_pinv, Z, products, U, n_phi, draw_phase, window=None):
         """The rest of _chunk for points sharing a time upsampling U and n_phi phases."""
         dev = self.device
         n = len(p['geocent_time'])
@@ -423,7 +465,22 @@ class BatchedLikelihood:
         def snr2(Z):
             return torch.einsum('njt,njk,nkt->nt', Z, G_pinv, Z).clamp_min(0)
 
-        if self.time_marginalization:
+        if window is None:
+            window = self.time_marginalization and self.peak_window and U >= 16
+        if window:
+            centre, full = self._window_centres(ks, G, Z, snr2(Z))
+            if full.any():  # those points on the full grid, the rest windowed
+                out = np.empty(n)
+                for sel, w in ((full, False), (~full, True)):
+                    if sel.any():
+                        i = np.flatnonzero(sel)
+                        t = torch.as_tensor(i, device=dev)
+                        out[i] = self._integrate({k: v[i] for k, v in p.items()}, ks, G[t], G_pinv[t], Z[t],
+                                                 [(ifo, pr[t]) for ifo, pr in products], U, n_phi, draw_phase, w)
+                return out
+            Z, log_w = self._windowed(p, products, centre, U)
+            del products
+        elif self.time_marginalization:
             Z = self._upsampled(products, Z, U)
             del products
             _, log_w = self._time_grid(p, U, n)
@@ -449,12 +506,40 @@ class BatchedLikelihood:
         floor = (self._cell_log_l(torch.einsum('pj,njt->npt', W, z_best), hh[:, :, None], scale)[:, :, 0].amax(dim=1)
                  + log_w.gather(1, t_best[:, None])[:, 0])
         keep_t = column_bound >= (floor - 40)[:, None]
-        columns = keep_t.any(dim=0).nonzero()[:, 0]
-        Z, log_w = Z[:, :, columns], torch.where(keep_t, log_w, -np.inf)[:, columns]
+        # Points whose peaks lie at different times keep different columns: their union can be far wider
+        # than any one point's set. So the few points that keep many columns go separately, and the rest
+        # use their own columns (padded to the largest count) when that beats the union.
+        k = keep_t.sum(dim=1)
+        light = k <= max(64.0, 4 * float(k.double().median()))
+        log_l = torch.empty(n, n_phi, dtype=torch.float64, device=dev)
+        for sel in (light, ~light):
+            i = sel.nonzero()[:, 0]
+            if len(i) == 0:
+                continue
+            kt, zs, lw = keep_t[i], Z[i], log_w[i]
+            columns = kt.any(dim=0).nonzero()[:, 0]
+            k_max = int(kt.sum(dim=1).max())
+            if k_max < 0.5 * len(columns):
+                order = torch.argsort(kt.to(torch.int8), dim=1, descending=True, stable=True)[:, :k_max]
+                zs = zs.gather(2, order[:, None, :].expand(-1, zs.shape[1], -1))
+                lw = torch.where(kt.gather(1, order), lw.gather(1, order), -np.inf)
+            else:
+                zs, lw = zs[:, :, columns], torch.where(kt, lw, -np.inf)[:, columns]
+            log_l[i] = self._phase_time_sum(W, zs, hh[i], lw, floor[i], None if scale is None else scale[i])
 
+        if not self.orbital_phase_marginalization:
+            return log_l[:, 0].cpu().numpy()
+        if draw_phase is None:
+            return (torch.logsumexp(log_l, dim=1) - np.log(n_phi)).cpu().numpy()
+        idx = _categorical(log_l, draw_phase)
+        return np.mod(phase.cpu().numpy()[idx] + (draw_phase.random(n) - 0.5) * 2 * np.pi / n_phi, 2 * np.pi)
+
+    def _phase_time_sum(self, W, Z, hh, log_w, floor, scale):
+        """log sum over the time columns of L(phase, t) w(t), for every phase of W: (n, n_phi)"""
+        n = Z.shape[0]
         block = max(1, int(1.6e7 // (n * max(Z.shape[-1], 1))))  # keep the (n, block, T) arrays ~100 MB
         log_l = []
-        for i in range(0, n_phi, block):
+        for i in range(0, W.shape[0], block):
             dh = torch.einsum('pj,njt->npt', W[i:i + block], Z)
             hb = hh[:, i:i + block, None]
             if self.distance_marginalization:
@@ -466,14 +551,7 @@ class BatchedLikelihood:
             else:
                 cells = dh - hb / 2
             log_l.append(torch.logsumexp(cells + log_w[:, None, :], dim=-1))
-        log_l = torch.cat(log_l, dim=1)  # (n, n_phi)
-
-        if not self.orbital_phase_marginalization:
-            return log_l[:, 0].cpu().numpy()
-        if draw_phase is None:
-            return (torch.logsumexp(log_l, dim=1) - np.log(n_phi)).cpu().numpy()
-        idx = _categorical(log_l, draw_phase)
-        return np.mod(phase.cpu().numpy()[idx] + (draw_phase.random(n) - 0.5) * 2 * np.pi / n_phi, 2 * np.pi)
+        return torch.cat(log_l, dim=1)
 
     @torch.inference_mode()
     def _reconstruct_chunk(self, p, rng):
